@@ -40,6 +40,7 @@ Python: `pip install -e bindings/python/`
 ## Directory AGENTS files
 - `.github/AGENTS.md` — CI/CD
 - `benchmark/AGENTS.md` — performance benchmarks
+- `benchmark/isa-comparison/AGENTS.md` — per-ISA-level benchmark programs
 - `bindings/AGENTS.md` — C++/Python bindings (router)
 - `bindings/cpp/AGENTS.md` — C++ bindings
 - `bindings/python/AGENTS.md` — Python bindings
