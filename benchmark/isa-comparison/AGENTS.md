@@ -15,3 +15,5 @@ across several. See README.md for how to run them.
 - Report distributions, not single figures, and keep each timed sample long enough that it
   measures the machine rather than the clock. `stats.h` carries the helper.
 - Do not commit datasets. Fetch them with a script that records provenance.
+- `analysis/` is for probes that isolate one variable and need no SVS build; see its own
+  AGENTS.md.

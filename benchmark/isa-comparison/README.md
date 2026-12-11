@@ -24,6 +24,10 @@ there.
 `build.sh` compiles them, `fetch_corpus.sh` downloads the dataset, `run_matrix.sh` runs the
 grid, `summarize.py` turns the CSVs into tables.
 
+`analysis/` holds diagnostic probes that answer why a kernel is shaped the way it is --
+effective clock, register width, accumulator depth, reduction cost, `FMLAL`. They have no
+SVS dependency and record their measured answers in their own README.
+
 ## Running it
 
 These programs are built outside CMake, against an already-built SVS tree, because the

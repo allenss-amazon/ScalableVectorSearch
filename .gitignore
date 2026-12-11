@@ -28,3 +28,9 @@ example_data_*/
 # Output of benchmark/isa-comparison (see its README): compiled programs and result CSVs.
 benchmark/isa-comparison/bin*/
 benchmark/isa-comparison/results/
+# The probes compile into their own directory by default, so the binaries are named here
+# explicitly: a wildcard would also match the sources they are built from.
+benchmark/isa-comparison/analysis/clock
+benchmark/isa-comparison/analysis/arm_kernel_shape
+benchmark/isa-comparison/analysis/arm_kernel_shape_sve
+benchmark/isa-comparison/analysis/x86_vector_width
