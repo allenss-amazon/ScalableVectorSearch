@@ -26,7 +26,38 @@
 
 namespace svs::distance {
 
-enum class AVX_AVAILABILITY { NONE, AVX2, AVX512 };
+// The ISA levels a distance kernel can be specialized for. Named for the x86 extensions
+// it first described; the AArch64 levels were added to the same enumeration because the
+// kernel templates, the ahead-of-time instantiation macros, and the dispatch surface are
+// all keyed on it, and downstream code already instantiates kernels through that key.
+//
+// NONE is the portable scalar fallback and is always reachable. Enumerators for a
+// different target than the one being compiled for are never selected: the predicates in
+// SVS_FOR_EACH_RUNTIME_ISA below answer false for them.
+enum class AVX_AVAILABILITY { NONE, AVX2, AVX512, NEON, NEON_DOTPROD, NEON_FHM };
+
+// The runtime ISA preference order, strongest level first, and the only place it is
+// written down. `M(LEVEL, PREDICATE)` is expanded once per level that the target can
+// reach, where PREDICATE names the svs::detail::AVXRuntimeFlags query that guards it.
+//
+// Each expansion is expected to return, so a call site ends the chain itself with the
+// AVX_AVAILABILITY::NONE kernel. That makes a target with no SIMD level -- the empty
+// expansion -- fall through to the scalar kernel rather than to an unreachable case.
+#if defined(__x86_64__)
+#define SVS_FOR_EACH_RUNTIME_ISA(M) \
+    M(AVX512, is_avx512f_supported) \
+    M(AVX2, is_avx2_supported)      \
+    /* end */
+#elif defined(__aarch64__)
+#define SVS_FOR_EACH_RUNTIME_ISA(M)            \
+    M(NEON_FHM, is_neon_fhm_supported)         \
+    M(NEON_DOTPROD, is_neon_dotprod_supported) \
+    M(NEON, is_neon_supported)                 \
+    /* end */
+#else
+// No SIMD kernels exist for this target; every call site falls through to NONE.
+#define SVS_FOR_EACH_RUNTIME_ISA(M) /* end */
+#endif
 
 constexpr std::array<size_t, 9> supported_dim_list{
     64, 96, 100, 128, 160, 200, 512, 768, svs::Dynamic};

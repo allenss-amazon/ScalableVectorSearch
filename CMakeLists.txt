@@ -91,6 +91,11 @@ add_library(svs::x86_options_base ALIAS svs_x86_options_base)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "(x86)|(X86)|(amd64)|(AMD64)")
     target_compile_options(svs_x86_options_base INTERFACE -march=x86-64 -mtune=generic)
     include("cmake/multi-arch.cmake")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "(aarch64)|(AARCH64)|(arm64)|(ARM64)")
+    # No baseline flag to match the x86 one above: an AArch64 compiler already targets
+    # Armv8-A generic unless told otherwise, so the dispatched kernels are the only code
+    # that needs a budget of its own, and each gets it from its own object library.
+    include("cmake/multi-arch-arm.cmake")
 endif()
 
 #####

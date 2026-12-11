@@ -1,7 +1,7 @@
 # AGENTS.md — ScalableVectorSearch
 
 ## What this project is
-High-performance C++ library for vector similarity search at billion scale. Uses Intel MKL, AVX-512/multi-arch SIMD dispatch, quantization, NUMA-aware memory, OpenMP threading. Python bindings via pybind11. Archetype: **C++** (with Python bindings).
+High-performance C++ library for vector similarity search at billion scale. Uses Intel MKL, multi-arch SIMD dispatch (AVX2/AVX-512 on x86, Advanced SIMD with optional FEAT_DotProd on AArch64), quantization, NUMA-aware memory, OpenMP threading. Python bindings via pybind11. Archetype: **C++** (with Python bindings).
 
 Tech stack: C++20, Intel MKL, OpenMP, pybind11, CMake.
 Core principle: **Performance over simplicity** in hot paths.
@@ -9,7 +9,7 @@ Core principle: **Performance over simplicity** in hot paths.
 ## How to work
 - Backward compatibility is default for public API (`include/svs/`)
 - Performance-critical: avoid allocations in hot loops, respect memory alignment
-- For SIMD dispatch changes: consult `cmake/multi-arch.cmake` and `include/svs/multi-arch/`
+- For SIMD dispatch changes: consult `cmake/multi-arch.cmake` (x86) or `cmake/multi-arch-arm.cmake` (AArch64), the matching `cmake/dispatch-surface*.cmake`, and `include/svs/multi-arch/`. The runtime ISA preference order lives in `SVS_FOR_EACH_RUNTIME_ISA` in `include/svs/core/distance/distance_core.h` and nowhere else
 - Python bindings: update `bindings/python/` and ensure GIL release for blocking MKL calls
 - Keep suggestions minimal and scoped: do not refactor entire files for 2-line changes.
 - Use the source-of-truth files below for mutable details; do not invent or hardcode versions/flags/matrices.
@@ -31,7 +31,7 @@ Test: `ctest --test-dir build`
 Python: `pip install -e bindings/python/`
 
 ## Source-of-truth files
-- Build: `CMakeLists.txt`, `cmake/*.cmake` (incl. `cmake/mkl.cmake`, `cmake/multi-arch.cmake`, `cmake/numa.cmake`)
+- Build: `CMakeLists.txt`, `cmake/*.cmake` (incl. `cmake/mkl.cmake`, `cmake/multi-arch.cmake`, `cmake/multi-arch-arm.cmake`, `cmake/numa.cmake`)
 - Dependencies: `bindings/python/pyproject.toml`, `bindings/python/setup.py`
 - CI: `.github/workflows/`
 - Style: `.clang-format`, `.pre-commit-config.yaml`
@@ -47,6 +47,8 @@ Python: `pip install -e bindings/python/`
 - `examples/AGENTS.md` — examples
 - `include/svs/AGENTS.md` — public C++ API
 - `include/svs/multi-arch/AGENTS.md` — SIMD/ISA dispatch macros
+- `include/svs/multi-arch/arm/AGENTS.md` — AArch64 per-ISA-level translation units
+- `include/svs/multi-arch/x86/AGENTS.md` — x86 per-ISA-level translation units
 - `include/svs/quantization/AGENTS.md` — quantization
 - `tests/AGENTS.md` — test suite
 - `tools/AGENTS.md` — tools

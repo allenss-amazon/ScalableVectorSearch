@@ -166,4 +166,42 @@ CATCH_TEMPLATE_TEST_CASE(
         }
     }
 #endif // __x86_64__
+
+#ifdef __aarch64__
+    if (svs::detail::avx_runtime_flags.is_neon_fhm_supported()) {
+        CATCH_SECTION("No NEON FEAT_FHM") {
+            auto& mutable_flags =
+                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+            auto original = mutable_flags;
+            mutable_flags.neon_fhm = false;
+            run_test();
+            mutable_flags = original;
+        }
+    }
+
+    if (svs::detail::avx_runtime_flags.is_neon_dotprod_supported()) {
+        CATCH_SECTION("No NEON dot product") {
+            auto& mutable_flags =
+                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+            auto original = mutable_flags;
+            mutable_flags.neon_fhm = false;
+            mutable_flags.neon_dotprod = false;
+            run_test();
+            mutable_flags = original;
+        }
+    }
+
+    if (svs::detail::avx_runtime_flags.is_neon_supported()) {
+        CATCH_SECTION("No NEON") {
+            auto& mutable_flags =
+                const_cast<svs::detail::AVXRuntimeFlags&>(svs::detail::avx_runtime_flags);
+            auto original = mutable_flags;
+            mutable_flags.neon_fhm = false;
+            mutable_flags.neon_dotprod = false;
+            mutable_flags.neon = false;
+            run_test();
+            mutable_flags = original;
+        }
+    }
+#endif // __aarch64__
 }

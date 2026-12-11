@@ -115,6 +115,37 @@ consteval bool is_one_or_zero(const char* ptr) {
 #endif
 
 /////
+///// Target architecture
+/////
+
+// Switching ifdefs to boolean defs helps reduce the probability of mistyping; see the
+// note on the Intel(R) AVX extensions below.
+
+// Targets with the x86 intrinsic headers and the Intel(R) AVX extension macros.
+#if defined(__i386__) || defined(__x86_64__)
+#define SVS_TARGET_X86 1
+#else
+#define SVS_TARGET_X86 0
+#endif
+
+// 64-bit x86 specifically. The ahead-of-time distance-kernel dispatch surface is built
+// only here: cmake/multi-arch.cmake is included for this target alone, so a 32-bit x86
+// build has no translation unit defining those kernels and must not declare them
+// `extern template`.
+#if defined(__x86_64__)
+#define SVS_TARGET_X86_64 1
+#else
+#define SVS_TARGET_X86_64 0
+#endif
+
+// 64-bit Arm, where Advanced SIMD (NEON) is part of the base ABI.
+#if defined(__aarch64__)
+#define SVS_TARGET_AARCH64 1
+#else
+#define SVS_TARGET_AARCH64 0
+#endif
+
+/////
 ///// Intel(R) AVX extensions
 /////
 
@@ -168,6 +199,39 @@ inline constexpr bool have_avx512_avx2 = true;
 #else
 #define SVS_AVX2 0
 inline constexpr bool have_avx512_avx2 = true;
+#endif
+
+/////
+///// Arm Advanced SIMD extensions
+/////
+
+// Advanced SIMD (NEON): 128-bit registers with fused multiply-add on 32-bit floats.
+#if defined(__ARM_NEON)
+#define SVS_NEON 1
+inline constexpr bool have_neon = true;
+#else
+#define SVS_NEON 0
+inline constexpr bool have_neon = false;
+#endif
+
+// FEAT_DotProd: the SDOT/UDOT 8-bit integer dot product. Reached through
+// `-march=...+dotprod`, so this is set per translation unit, not per build.
+#if defined(__ARM_FEATURE_DOTPROD)
+#define SVS_NEON_DOTPROD 1
+inline constexpr bool have_neon_dotprod = true;
+#else
+#define SVS_NEON_DOTPROD 0
+inline constexpr bool have_neon_dotprod = false;
+#endif
+
+// FEAT_FHM: the FMLAL/FMLAL2 widening half-precision multiply-add. Reached through
+// `-march=...+fp16fml`, so this too is set per translation unit.
+#if defined(__ARM_FEATURE_FP16_FML)
+#define SVS_NEON_FHM 1
+inline constexpr bool have_neon_fhm = true;
+#else
+#define SVS_NEON_FHM 0
+inline constexpr bool have_neon_fhm = false;
 #endif
 
 } // namespace svs::arch

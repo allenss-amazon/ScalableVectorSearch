@@ -71,6 +71,12 @@ SVS supports:
   - 4th generation (Sapphire Rapids)
   - 5th generation (Emerald Rapids)
   - 6th generation (Granite Rapids)
+* Optimizations for 64-bit Arm processors:
+  - Advanced SIMD (NEON), which the AArch64 base ABI guarantees
+  - FEAT_DotProd (SDOT/UDOT) for the 8-bit integer element types, where available
+
+The instruction set is selected at run time from what the CPU reports, so one build runs on
+every supported processor and uses the strongest kernels that processor has.
 
 See [Roadmap](https://intel.github.io/ScalableVectorSearch/roadmap.html) for upcoming features.
 

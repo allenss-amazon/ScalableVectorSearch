@@ -17,6 +17,12 @@ Build modules, dependency wiring, and feature toggles.
 - **`cmake/numa.cmake`:** NUMA-aware memory allocation. Respect NUMA topology assumptions in performance-critical code.
 - **`cmake/openmp.cmake`:** Threading model. Do not assume specific OpenMP version or runtime without checking source-of-truth.
 
+## Target-neutral modules
+- **`cmake/multi-arch-arm.cmake`:** the AArch64 counterpart of `cmake/multi-arch.cmake`. Same rule: no `-march` outside it.
+- **`cmake/generate-dispatch-surface.cmake`:** derives one target's surface. Targets are rows of `SVS_DISPATCH_TARGETS` there, each naming its declaration file, its translation-unit directory, and the header it generates; adding a target means adding a row, not a second copy of the generator.
+- **`cmake/dispatch-surface.cmake`, `cmake/dispatch-surface-arm.cmake`:** the declarations themselves -- extents and ISA levels, one file per target. The first documents the bookkeeping both follow.
+- **`cmake/validate-dispatch-surface.cmake`:** checks a declaration against `svs::distance::AVX_AVAILABILITY`. Its diagnostics name the offending entry; keep them that way.
+
 ## Guardrails
 - Do not remove optimization flags without justification and benchmark validation.
 - Keep CMake minimum version conservative unless a new feature is required across all CI targets.

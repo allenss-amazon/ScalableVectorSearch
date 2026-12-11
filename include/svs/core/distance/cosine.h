@@ -47,17 +47,16 @@ class CosineSimilarity {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm, size_t N) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                a, b, a_norm, lib::MaybeStatic(N)
-            );
-        }
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
-            // We do not support AVX2 on CS yet, but it will fallback to generic anyway
-            return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
-                a, b, a_norm, lib::MaybeStatic(N)
-            );
-        }
+        // A level without a kernel for this type pair resolves to the scalar fallback, so
+        // the chain is the same whether or not the level covers the pair.
+#define SVS_CS_TRY_LEVEL(LEVEL, SUPPORTED)                                              \
+    if (__builtin_expect(svs::detail::avx_runtime_flags.SUPPORTED(), 1)) {              \
+        return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::LEVEL>::compute( \
+            a, b, a_norm, lib::MaybeStatic(N)                                           \
+        );                                                                              \
+    }
+        SVS_FOR_EACH_RUNTIME_ISA(SVS_CS_TRY_LEVEL)
+#undef SVS_CS_TRY_LEVEL
         return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::NONE>::compute(
             a, b, a_norm, lib::MaybeStatic(N)
         );
@@ -65,26 +64,21 @@ class CosineSimilarity {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, float a_norm) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            if constexpr (is_dim_supported<N>()) {
-                return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                    a, b, a_norm, lib::MaybeStatic<N>()
-                );
-            } else {
-                return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::
-                    compute(a, b, a_norm, lib::MaybeStatic(N));
-            }
-        }
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
-            if constexpr (is_dim_supported<N>()) {
-                return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
-                    a, b, a_norm, lib::MaybeStatic<N>()
-                );
-            } else {
-                return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::
-                    compute(a, b, a_norm, lib::MaybeStatic(N));
-            }
-        }
+        // An extent outside `supported_dim_list` has no ahead-of-time kernel, so it is
+        // routed to the dynamic-extent one rather than instantiated here.
+#define SVS_CS_TRY_LEVEL(LEVEL, SUPPORTED)                                            \
+    if (__builtin_expect(svs::detail::avx_runtime_flags.SUPPORTED(), 1)) {            \
+        if constexpr (is_dim_supported<N>()) {                                        \
+            return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::LEVEL>::compute( \
+                a, b, a_norm, lib::MaybeStatic<N>()                                   \
+            );                                                                        \
+        } else {                                                                      \
+            return CosineSimilarityImpl<Dynamic, Ea, Eb, AVX_AVAILABILITY::LEVEL>::   \
+                compute(a, b, a_norm, lib::MaybeStatic(N));                           \
+        }                                                                             \
+    }
+        SVS_FOR_EACH_RUNTIME_ISA(SVS_CS_TRY_LEVEL)
+#undef SVS_CS_TRY_LEVEL
         return CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::NONE>::compute(
             a, b, a_norm, lib::MaybeStatic<N>()
         );
@@ -497,12 +491,305 @@ struct CosineSimilarityImpl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX2> {
 
 #endif
 
-#if defined(__x86_64__)
+/////
+///// Arm Advanced SIMD Implementations
+/////
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON)
+#if SVS_NEON
+
+// Eight lanes, the same width the Intel(R) AVX2 kernel uses, so that the two agree
+// bit-for-bit; svs/core/distance/simd_utils_neon.h records why that is worth having.
+template <> struct CosineFloatOp<8> : public svs::simd::ConvertToFloat<8> {
+    using parent = svs::simd::ConvertToFloat<8>;
+    using mask_t = typename parent::mask_t;
+    using reg_t = svs::simd::float32x8_t;
+    static constexpr size_t simd_width = 8;
+
+    // A lightweight struct to contain both the partial results for the inner product
+    // of the left-hand and right-hand as well as partial results for computing the norm
+    // of the right-hand.
+    struct Pair {
+        reg_t op;
+        reg_t norm;
+    };
+
+    static Pair init() { return {simd::setzero_f32x8(), simd::setzero_f32x8()}; };
+
+    static Pair accumulate(Pair accumulator, reg_t a, reg_t b) {
+        return {
+            simd::fmadd_f32x8(a, b, accumulator.op),
+            simd::fmadd_f32x8(b, b, accumulator.norm)};
+    }
+
+    static Pair accumulate(mask_t /*m*/, Pair accumulator, reg_t a, reg_t b) {
+        // As for Intel(R) AVX2, masking is handled in the load operations: the inactive
+        // lanes hold zero, so they contribute nothing to either partial result.
+        return accumulate(accumulator, a, b);
+    }
+
+    static Pair combine(Pair x, Pair y) {
+        return {simd::add_f32x8(x.op, y.op), simd::add_f32x8(x.norm, y.norm)};
+    }
+
+    static std::pair<float, float> reduce(Pair x) {
+        return std::make_pair(simd::reduce_add_f32x8(x.op), simd::reduce_add_f32x8(x.norm));
+    }
+};
+
+// Integer kernels, the counterpart of the Intel(R) AVX-512 VNNI ones.
+template <std::integral To, size_t SIMDWidth> struct CosineDotProdOp;
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_DOTPROD)
+#if SVS_NEON_DOTPROD
+
+///
+/// Cosine similarity of 8-bit operands: the inner product and the right-hand norm both
+/// accumulated in integers, as the Intel(R) AVX-512 VNNI kernel does, with the single
+/// floating-point division applied to the exact integer totals. The accumulator bounds
+/// are those recorded on `IPDotProdOp` in svs/core/distance/inner_product.h; the norm's
+/// terms are the smaller of the two sums, so the inner product's bound governs.
+///
+template <>
+struct CosineDotProdOp<int8_t, 16> : public svs::simd::ConvertForDotProd<int8_t, 16> {
+    using parent = svs::simd::ConvertForDotProd<int8_t, 16>;
+    using reg_t = typename parent::reg_t;
+    using mask_t = typename parent::mask_t;
+
+    // Partial results for the inner product of the two arguments and for the norm of the
+    // right-hand one, which cosine similarity needs alongside it.
+    struct Pair {
+        int32x4_t op;
+        int32x4_t norm;
+    };
+
+    SVS_FORCE_INLINE static Pair init() {
+        auto zero = vdupq_n_s32(0);
+        return {zero, zero};
+    }
+
+    SVS_FORCE_INLINE static Pair accumulate(Pair accumulator, reg_t a, reg_t b) {
+        return {vdotq_s32(accumulator.op, a, b), vdotq_s32(accumulator.norm, b, b)};
+    }
+
+    SVS_FORCE_INLINE static Pair
+    accumulate(mask_t /*m*/, Pair accumulator, reg_t a, reg_t b) {
+        // The loads zero the inactive lanes, whose products are then zero.
+        return accumulate(accumulator, a, b);
+    }
+
+    SVS_FORCE_INLINE static Pair combine(Pair x, Pair y) {
+        return {vaddq_s32(x.op, y.op), vaddq_s32(x.norm, y.norm)};
+    }
+
+    SVS_FORCE_INLINE static std::pair<float, float> reduce(Pair x) {
+        return std::make_pair(
+            lib::narrow_cast<float>(vaddvq_s32(x.op)),
+            lib::narrow_cast<float>(vaddvq_s32(x.norm))
+        );
+    }
+};
+
+/// As `CosineDotProdOp<int8_t, 16>`, with UDOT and unsigned accumulators.
+template <>
+struct CosineDotProdOp<uint8_t, 16> : public svs::simd::ConvertForDotProd<uint8_t, 16> {
+    using parent = svs::simd::ConvertForDotProd<uint8_t, 16>;
+    using reg_t = typename parent::reg_t;
+    using mask_t = typename parent::mask_t;
+
+    struct Pair {
+        uint32x4_t op;
+        uint32x4_t norm;
+    };
+
+    SVS_FORCE_INLINE static Pair init() {
+        auto zero = vdupq_n_u32(0);
+        return {zero, zero};
+    }
+
+    SVS_FORCE_INLINE static Pair accumulate(Pair accumulator, reg_t a, reg_t b) {
+        return {vdotq_u32(accumulator.op, a, b), vdotq_u32(accumulator.norm, b, b)};
+    }
+
+    SVS_FORCE_INLINE static Pair
+    accumulate(mask_t /*m*/, Pair accumulator, reg_t a, reg_t b) {
+        return accumulate(accumulator, a, b);
+    }
+
+    SVS_FORCE_INLINE static Pair combine(Pair x, Pair y) {
+        return {vaddq_u32(x.op, y.op), vaddq_u32(x.norm, y.norm)};
+    }
+
+    SVS_FORCE_INLINE static std::pair<float, float> reduce(Pair x) {
+        return std::make_pair(
+            lib::narrow_cast<float>(vaddvq_u32(x.op)),
+            lib::narrow_cast<float>(vaddvq_u32(x.norm))
+        );
+    }
+};
+
+// Selects the op for one element-type pair at the dot-product level; see the matching
+// overload set in svs/core/distance/euclidean.h for why this is an overload set.
+template <size_t N>
+SVS_FORCE_INLINE float cosine_neon_dotprod(
+    const int8_t* a, const int8_t* b, float a_norm, lib::MaybeStatic<N> length
+) {
+    auto [sum, norm] = simd::generic_simd_op(CosineDotProdOp<int8_t, 16>{}, a, b, length);
+    return sum / (std::sqrt(norm) * a_norm);
+}
+
+template <size_t N>
+SVS_FORCE_INLINE float cosine_neon_dotprod(
+    const uint8_t* a, const uint8_t* b, float a_norm, lib::MaybeStatic<N> length
+) {
+    auto [sum, norm] = simd::generic_simd_op(CosineDotProdOp<uint8_t, 16>{}, a, b, length);
+    return sum / (std::sqrt(norm) * a_norm);
+}
+
+template <typename Ea, typename Eb, size_t N>
+SVS_FORCE_INLINE float
+cosine_neon_dotprod(const Ea* a, const Eb* b, float a_norm, lib::MaybeStatic<N> length) {
+    auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<8>{}, a, b, length);
+    return sum / (std::sqrt(norm) * a_norm);
+}
+
+#endif
+
+// Binary16 kernels for FEAT_FHM.
+template <size_t Bits, size_t SIMDWidth> struct CosineFhmOp;
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_FHM)
+#if SVS_NEON_FHM
+
+///
+/// Cosine similarity of binary16 operands. Both partial results -- the inner product and
+/// the norm of the right-hand argument -- are products of two binary16 values, so both go
+/// through FMLAL. Returns what `CosineFloatOp<8>` returns, bit for bit.
+///
+template <> struct CosineFhmOp<16, 8> : public svs::simd::ConvertForFhm<16, 8> {
+    using parent = svs::simd::ConvertForFhm<16, 8>;
+    using reg_t = typename parent::reg_t;
+    using mask_t = typename parent::mask_t;
+
+    struct Pair {
+        svs::simd::float32x8_t op;
+        svs::simd::float32x8_t norm;
+    };
+
+    SVS_FORCE_INLINE static Pair init() {
+        return {simd::setzero_f32x8(), simd::setzero_f32x8()};
+    }
+
+    SVS_FORCE_INLINE static Pair accumulate(Pair accumulator, reg_t a, reg_t b) {
+        return {
+            simd::fmlal_f16x8(accumulator.op, a, b),
+            simd::fmlal_f16x8(accumulator.norm, b, b)};
+    }
+
+    SVS_FORCE_INLINE static Pair
+    accumulate(mask_t /*m*/, Pair accumulator, reg_t a, reg_t b) {
+        // The loads zero the inactive lanes, whose products are then zero.
+        return accumulate(accumulator, a, b);
+    }
+
+    SVS_FORCE_INLINE static Pair combine(Pair x, Pair y) {
+        return {simd::add_f32x8(x.op, y.op), simd::add_f32x8(x.norm, y.norm)};
+    }
+
+    SVS_FORCE_INLINE static std::pair<float, float> reduce(Pair x) {
+        return std::make_pair(
+            simd::reduce_add_f32x8(x.op), simd::reduce_add_f32x8(x.norm)
+        );
+    }
+};
+
+// Selects the op for one element-type pair at the FEAT_FHM level; see the matching overload
+// set in svs/core/distance/inner_product.h.
+template <size_t N>
+SVS_FORCE_INLINE float cosine_neon_fhm(
+    const Float16* a, const Float16* b, float a_norm, lib::MaybeStatic<N> length
+) {
+    auto [sum, norm] = simd::generic_simd_op(CosineFhmOp<16, 8>{}, a, b, length);
+    return sum / (std::sqrt(norm) * a_norm);
+}
+
+template <typename Ea, typename Eb, size_t N>
+SVS_FORCE_INLINE float cosine_neon_fhm(
+    const Ea* a, const Eb* b, float a_norm, lib::MaybeStatic<N> length
+) {
+    return cosine_neon_dotprod(a, b, a_norm, length);
+}
+
+#endif
+
+#include "svs/multi-arch/arm/preprocessor.h"
+
+// One kernel per element-type pair at each Arm ISA level; see the matching block in
+// svs/core/distance/euclidean.h.
+#define SVS_CS_NEON_KERNEL(Ea, Eb, ...)                                                  \
+    template <size_t N> struct CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::NEON> { \
+        SVS_NOINLINE static float                                                        \
+        compute(const Ea* a, const Eb* b, float a_norm, lib::MaybeStatic<N> length) {    \
+            auto [sum, norm] = simd::generic_simd_op(CosineFloatOp<8>{}, a, b, length);  \
+            return sum / (std::sqrt(norm) * a_norm);                                     \
+        }                                                                                \
+    };
+SVS_FOR_EACH_TYPE_PAIR(SVS_CS_NEON_KERNEL)
+#undef SVS_CS_NEON_KERNEL
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_DOTPROD)
+#if SVS_NEON_DOTPROD
+
+#define SVS_CS_NEON_DOTPROD_KERNEL(Ea, Eb, ...)                                       \
+    template <size_t N>                                                               \
+    struct CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::NEON_DOTPROD> {          \
+        SVS_NOINLINE static float                                                     \
+        compute(const Ea* a, const Eb* b, float a_norm, lib::MaybeStatic<N> length) { \
+            return cosine_neon_dotprod(a, b, a_norm, length);                         \
+        }                                                                             \
+    };
+SVS_FOR_EACH_TYPE_PAIR(SVS_CS_NEON_DOTPROD_KERNEL)
+#undef SVS_CS_NEON_DOTPROD_KERNEL
+
+#endif
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_FHM)
+#if SVS_NEON_FHM
+
+#define SVS_CS_NEON_FHM_KERNEL(Ea, Eb, ...)                                       \
+    template <size_t N>                                                           \
+    struct CosineSimilarityImpl<N, Ea, Eb, AVX_AVAILABILITY::NEON_FHM> {           \
+        SVS_NOINLINE static float compute(                                        \
+            const Ea* a, const Eb* b, float a_norm, lib::MaybeStatic<N> length    \
+        ) {                                                                       \
+            return cosine_neon_fhm(a, b, a_norm, length);                         \
+        }                                                                         \
+    };
+SVS_FOR_EACH_TYPE_PAIR(SVS_CS_NEON_FHM_KERNEL)
+#undef SVS_CS_NEON_FHM_KERNEL
+
+#endif
+
+#endif
+
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_X86_64)
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_AARCH64)
+#if SVS_TARGET_X86_64
 
 #include "svs/core/distance/dispatch_surface.h" // generated by cmake configure
 #include "svs/multi-arch/x86/preprocessor.h"
 
 // Declare cosine similarity kernels for all supported <dim, avx_level> combinations
+#define SVS_CS_EXTERN(DIM, LEVEL) SVS_INSTANTIATE_CS(extern template, DIM, LEVEL)
+SVS_FOR_EACH_DISPATCH_TARGET(SVS_CS_EXTERN)
+#undef SVS_CS_EXTERN
+
+#elif SVS_TARGET_AARCH64
+
+#include "svs/core/distance/dispatch_surface_arm.h" // generated by cmake configure
+#include "svs/multi-arch/arm/preprocessor.h"
+
+// Declare cosine similarity kernels for all supported <dim, isa_level> combinations
 #define SVS_CS_EXTERN(DIM, LEVEL) SVS_INSTANTIATE_CS(extern template, DIM, LEVEL)
 SVS_FOR_EACH_DISPATCH_TARGET(SVS_CS_EXTERN)
 #undef SVS_CS_EXTERN

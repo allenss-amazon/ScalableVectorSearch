@@ -86,16 +86,14 @@ class L2 {
   public:
     template <typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b, size_t N) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                a, b, lib::MaybeStatic(N)
-            );
-        }
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
-            return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
-                a, b, lib::MaybeStatic(N)
-            );
-        }
+#define SVS_L2_TRY_LEVEL(LEVEL, SUPPORTED)                                 \
+    if (__builtin_expect(svs::detail::avx_runtime_flags.SUPPORTED(), 1)) { \
+        return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::LEVEL>::compute(  \
+            a, b, lib::MaybeStatic(N)                                      \
+        );                                                                 \
+    }
+        SVS_FOR_EACH_RUNTIME_ISA(SVS_L2_TRY_LEVEL)
+#undef SVS_L2_TRY_LEVEL
         return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::NONE>::compute(
             a, b, lib::MaybeStatic(N)
         );
@@ -103,28 +101,22 @@ class L2 {
 
     template <size_t N, typename Ea, typename Eb>
     static constexpr float compute(const Ea* a, const Eb* b) {
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx512f_supported(), 1)) {
-            if constexpr (is_dim_supported<N>()) {
-                return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                    a, b, lib::MaybeStatic<N>()
-                );
-            } else {
-                return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX512>::compute(
-                    a, b, lib::MaybeStatic(N)
-                );
-            }
-        }
-        if (__builtin_expect(svs::detail::avx_runtime_flags.is_avx2_supported(), 1)) {
-            if constexpr (is_dim_supported<N>()) {
-                return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
-                    a, b, lib::MaybeStatic<N>()
-                );
-            } else {
-                return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::AVX2>::compute(
-                    a, b, lib::MaybeStatic(N)
-                );
-            }
-        }
+        // An extent outside `supported_dim_list` has no ahead-of-time kernel, so it is
+        // routed to the dynamic-extent one rather than instantiated here.
+#define SVS_L2_TRY_LEVEL(LEVEL, SUPPORTED)                                    \
+    if (__builtin_expect(svs::detail::avx_runtime_flags.SUPPORTED(), 1)) {    \
+        if constexpr (is_dim_supported<N>()) {                                \
+            return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::LEVEL>::compute(       \
+                a, b, lib::MaybeStatic<N>()                                   \
+            );                                                                \
+        } else {                                                              \
+            return L2Impl<Dynamic, Ea, Eb, AVX_AVAILABILITY::LEVEL>::compute( \
+                a, b, lib::MaybeStatic(N)                                     \
+            );                                                                \
+        }                                                                     \
+    }
+        SVS_FOR_EACH_RUNTIME_ISA(SVS_L2_TRY_LEVEL)
+#undef SVS_L2_TRY_LEVEL
         return L2Impl<N, Ea, Eb, AVX_AVAILABILITY::NONE>::compute(
             a, b, lib::MaybeStatic<N>()
         );
@@ -434,12 +426,227 @@ template <size_t N> struct L2Impl<N, uint8_t, uint8_t, AVX_AVAILABILITY::AVX2> {
 
 #endif
 
-#if defined(__x86_64__)
+/////
+///// Arm Advanced SIMD Implementations
+/////
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON)
+#if SVS_NEON
+
+// Eight lanes, the same width the Intel(R) AVX2 kernel uses, so that the two agree
+// bit-for-bit; svs/core/distance/simd_utils_neon.h records why that is worth having.
+template <> struct L2FloatOp<8> : public svs::simd::ConvertToFloat<8> {
+    using parent = svs::simd::ConvertToFloat<8>;
+    using mask_t = typename parent::mask_t;
+    using reg_t = svs::simd::float32x8_t;
+    static constexpr size_t simd_width = 8;
+
+    static reg_t init() { return simd::setzero_f32x8(); }
+
+    static reg_t accumulate(reg_t accumulator, reg_t a, reg_t b) {
+        auto c = simd::sub_f32x8(a, b);
+        return simd::fmadd_f32x8(c, c, accumulator);
+    }
+
+    static reg_t accumulate(mask_t /*m*/, reg_t accumulator, reg_t a, reg_t b) {
+        // As for Intel(R) AVX2, masking is handled in the load operations: the inactive
+        // lanes hold zero, so their contribution is already zero.
+        auto c = simd::sub_f32x8(a, b);
+        return simd::fmadd_f32x8(c, c, accumulator);
+    }
+
+    static reg_t combine(reg_t x, reg_t y) { return simd::add_f32x8(x, y); }
+    static float reduce(reg_t x) { return simd::reduce_add_f32x8(x); }
+};
+
+// Integer kernels, the counterpart of the Intel(R) AVX-512 VNNI ones.
+template <std::integral To, size_t SIMDWidth> struct L2DotProdOp;
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_DOTPROD)
+#if SVS_NEON_DOTPROD
+
+///
+/// Squared Euclidean distance between 8-bit operands, accumulated in integers.
+///
+/// UDOT squares and sums four lanes per 32-bit accumulator lane with no intermediate
+/// rounding, so the result is exact and matches the Intel(R) AVX-512 VNNI kernel, which is
+/// likewise exact. The 32-bit accumulator is the bound: each term is at most 255^2, so a
+/// vector of more than 2^32 / 255^2, about 66000, elements can wrap it. Every extent in
+/// `supported_dim_list` is far below that, and the x86 kernel carries the same bound at
+/// half the headroom, its accumulator being signed.
+///
+/// Both operand types reach UDOT through the absolute difference, because |a - b| is at
+/// most 255 for 8-bit operands and so always fits an unsigned 8-bit lane -- the squaring
+/// makes the sign irrelevant.
+///
+template <>
+struct L2DotProdOp<uint8_t, 16> : public svs::simd::ConvertForDotProd<uint8_t, 16> {
+    using parent = svs::simd::ConvertForDotProd<uint8_t, 16>;
+    using reg_t = typename parent::reg_t;
+    using mask_t = typename parent::mask_t;
+    using accum_t = uint32x4_t;
+
+    SVS_FORCE_INLINE static accum_t init() { return vdupq_n_u32(0); }
+
+    SVS_FORCE_INLINE static accum_t accumulate(accum_t accumulator, reg_t a, reg_t b) {
+        auto difference = vabdq_u8(a, b);
+        return vdotq_u32(accumulator, difference, difference);
+    }
+
+    SVS_FORCE_INLINE static accum_t
+    accumulate(mask_t /*m*/, accum_t accumulator, reg_t a, reg_t b) {
+        // The loads zero the inactive lanes, whose difference is then zero.
+        return accumulate(accumulator, a, b);
+    }
+
+    SVS_FORCE_INLINE static accum_t combine(accum_t x, accum_t y) {
+        return vaddq_u32(x, y);
+    }
+
+    SVS_FORCE_INLINE static float reduce(accum_t x) {
+        return lib::narrow_cast<float>(vaddvq_u32(x));
+    }
+};
+
+/// As `L2DotProdOp<uint8_t, 16>`, with the signed operands biased into unsigned form
+/// first, because SABD cannot represent the difference.
+template <>
+struct L2DotProdOp<int8_t, 16> : public svs::simd::ConvertForDotProd<int8_t, 16> {
+    using parent = svs::simd::ConvertForDotProd<int8_t, 16>;
+    using reg_t = typename parent::reg_t;
+    using mask_t = typename parent::mask_t;
+    using accum_t = uint32x4_t;
+
+    SVS_FORCE_INLINE static accum_t init() { return vdupq_n_u32(0); }
+
+    SVS_FORCE_INLINE static accum_t accumulate(accum_t accumulator, reg_t a, reg_t b) {
+        // SABD cannot be used directly: |a - b| reaches 255, which no signed 8-bit lane
+        // holds. Flipping the sign bit maps the signed value v to the unsigned v + 128,
+        // which leaves every difference unchanged and puts both operands in range for
+        // UABD.
+        const uint8x16_t sign_bit = vdupq_n_u8(0x80);
+        auto difference = vabdq_u8(
+            veorq_u8(vreinterpretq_u8_s8(a), sign_bit),
+            veorq_u8(vreinterpretq_u8_s8(b), sign_bit)
+        );
+        return vdotq_u32(accumulator, difference, difference);
+    }
+
+    SVS_FORCE_INLINE static accum_t
+    accumulate(mask_t /*m*/, accum_t accumulator, reg_t a, reg_t b) {
+        // The loads zero the inactive lanes, whose difference is then zero.
+        return accumulate(accumulator, a, b);
+    }
+
+    SVS_FORCE_INLINE static accum_t combine(accum_t x, accum_t y) {
+        return vaddq_u32(x, y);
+    }
+
+    SVS_FORCE_INLINE static float reduce(accum_t x) {
+        return lib::narrow_cast<float>(vaddvq_u32(x));
+    }
+};
+
+#endif
+
+// Selects the op for one element-type pair at the dot-product level. The two 8-bit integer
+// pairs have an exact integer kernel; every other pair -- including the mixed ones, where
+// one side is wider than 8 bits -- has no integer form and converts to `float`. Written as
+// an overload set so that the type-pair list stays in one place: partial ordering picks
+// the 8-bit overloads, and the generic one covers the rest.
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_DOTPROD)
+#if SVS_NEON_DOTPROD
+
+template <size_t N>
+SVS_FORCE_INLINE float
+l2_neon_dotprod(const int8_t* a, const int8_t* b, lib::MaybeStatic<N> length) {
+    return simd::generic_simd_op(L2DotProdOp<int8_t, 16>{}, a, b, length);
+}
+
+template <size_t N>
+SVS_FORCE_INLINE float
+l2_neon_dotprod(const uint8_t* a, const uint8_t* b, lib::MaybeStatic<N> length) {
+    return simd::generic_simd_op(L2DotProdOp<uint8_t, 16>{}, a, b, length);
+}
+
+template <typename Ea, typename Eb, size_t N>
+SVS_FORCE_INLINE float
+l2_neon_dotprod(const Ea* a, const Eb* b, lib::MaybeStatic<N> length) {
+    return simd::generic_simd_op(L2FloatOp<8>{}, a, b, length);
+}
+
+#endif
+
+#include "svs/multi-arch/arm/preprocessor.h"
+
+// One kernel per element-type pair at each Arm ISA level. Every pair is covered:
+// `ConvertToFloat<8>` loads all four element types, so the floating-point op serves any
+// combination of them, and no pair is left on the scalar fallback.
+#define SVS_L2_NEON_KERNEL(Ea, Eb, ...)                                    \
+    template <size_t N> struct L2Impl<N, Ea, Eb, AVX_AVAILABILITY::NEON> { \
+        SVS_NOINLINE static float                                          \
+        compute(const Ea* a, const Eb* b, lib::MaybeStatic<N> length) {    \
+            return simd::generic_simd_op(L2FloatOp<8>{}, a, b, length);    \
+        }                                                                  \
+    };
+SVS_FOR_EACH_TYPE_PAIR(SVS_L2_NEON_KERNEL)
+#undef SVS_L2_NEON_KERNEL
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_DOTPROD)
+#if SVS_NEON_DOTPROD
+
+#define SVS_L2_NEON_DOTPROD_KERNEL(Ea, Eb, ...)                                    \
+    template <size_t N> struct L2Impl<N, Ea, Eb, AVX_AVAILABILITY::NEON_DOTPROD> { \
+        SVS_NOINLINE static float                                                  \
+        compute(const Ea* a, const Eb* b, lib::MaybeStatic<N> length) {            \
+            return l2_neon_dotprod(a, b, length);                                  \
+        }                                                                          \
+    };
+SVS_FOR_EACH_TYPE_PAIR(SVS_L2_NEON_DOTPROD_KERNEL)
+#undef SVS_L2_NEON_DOTPROD_KERNEL
+
+#endif
+
+SVS_VALIDATE_BOOL_ENV(SVS_NEON_FHM)
+#if SVS_NEON_FHM
+
+// FEAT_FHM buys nothing here. FMLAL multiplies two binary16 operands, and squared Euclidean
+// distance needs their difference first; taking that difference in half precision would
+// round it, and expanding to a*a - 2*a*b + b*b to reach the multiplies would cancel
+// catastrophically for the near neighbours this kernel exists to rank. So the level's L2
+// kernels are the dot-product level's, whose instructions are available here too.
+#define SVS_L2_NEON_FHM_KERNEL(Ea, Eb, ...)                                        \
+    template <size_t N> struct L2Impl<N, Ea, Eb, AVX_AVAILABILITY::NEON_FHM> {      \
+        SVS_NOINLINE static float                                                   \
+        compute(const Ea* a, const Eb* b, lib::MaybeStatic<N> length) {             \
+            return l2_neon_dotprod(a, b, length);                                   \
+        }                                                                           \
+    };
+SVS_FOR_EACH_TYPE_PAIR(SVS_L2_NEON_FHM_KERNEL)
+#undef SVS_L2_NEON_FHM_KERNEL
+
+#endif
+
+#endif
+
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_X86_64)
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_AARCH64)
+#if SVS_TARGET_X86_64
 
 #include "svs/core/distance/dispatch_surface.h" // generated by cmake configure
 #include "svs/multi-arch/x86/preprocessor.h"
 
 // Declare L2 kernels for all supported <dim, avx_level> combinations
+#define SVS_L2_EXTERN(DIM, LEVEL) SVS_INSTANTIATE_L2(extern template, DIM, LEVEL)
+SVS_FOR_EACH_DISPATCH_TARGET(SVS_L2_EXTERN)
+#undef SVS_L2_EXTERN
+
+#elif SVS_TARGET_AARCH64
+
+#include "svs/core/distance/dispatch_surface_arm.h" // generated by cmake configure
+#include "svs/multi-arch/arm/preprocessor.h"
+
+// Declare L2 kernels for all supported <dim, isa_level> combinations
 #define SVS_L2_EXTERN(DIM, LEVEL) SVS_INSTANTIATE_L2(extern template, DIM, LEVEL)
 SVS_FOR_EACH_DISPATCH_TARGET(SVS_L2_EXTERN)
 #undef SVS_L2_EXTERN

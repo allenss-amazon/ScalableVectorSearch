@@ -32,6 +32,14 @@ namespace svs::lib {
 template <typename T> void prefetch_l0(const T* ptr) {
     _mm_prefetch(static_cast<const void*>(ptr), _MM_HINT_T0);
 }
+#elif defined(__aarch64__)
+// PRFM PLDL1KEEP, the AArch64 counterpart of PREFETCHT0: load, into L1, retained. Reached
+// through the builtin because Advanced SIMD has no prefetch intrinsic. Not a no-op fallback
+// -- the loop below issues one of these per cache line of every neighbor vector a search
+// visits, and without them those vectors are fetched on demand.
+template <typename T> void prefetch_l0(const T* ptr) {
+    __builtin_prefetch(static_cast<const void*>(ptr), 0 /* read */, 3 /* L1, retained */);
+}
 #else
 // Do nothing if prefetch is not-available.
 template <typename T> void prefetch_l0([[maybe_unused]] const T* ptr) {}

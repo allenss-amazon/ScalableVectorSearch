@@ -17,7 +17,7 @@
 #####
 ##### Inputs:
 #####   SVS_DISPATCH_SURFACE_FILE -- the declaration to read
-#####   SVS_X86_SRC_DIR           -- where per-level translation units live
+#####   SVS_DISPATCH_SRC_DIR      -- where per-level translation units live
 #####
 ##### Outputs:
 #####   SVS_SUPPORTED_DIMS, SVS_ISA_LEVELS -- verbatim from the declaration
@@ -41,8 +41,8 @@ if(NOT EXISTS "${SVS_DISPATCH_SURFACE_FILE}")
         "SVS_DISPATCH_SURFACE_FILE does not exist: ${SVS_DISPATCH_SURFACE_FILE}"
     )
 endif()
-if(NOT SVS_X86_SRC_DIR)
-    message(FATAL_ERROR "SVS_X86_SRC_DIR is not set.")
+if(NOT SVS_DISPATCH_SRC_DIR)
+    message(FATAL_ERROR "SVS_DISPATCH_SRC_DIR is not set.")
 endif()
 
 # Set the variables and include the surface file to populate them
@@ -170,10 +170,10 @@ foreach(level_spec IN LISTS SVS_ISA_LEVELS)
     endif()
 
     # infix source files exist
-    if(NOT EXISTS "${SVS_X86_SRC_DIR}/${infix}.cpp")
+    if(NOT EXISTS "${SVS_DISPATCH_SRC_DIR}/${infix}.cpp")
         message(FATAL_ERROR
             "ISA level '${level}' has no translation unit: expected "
-            "${SVS_X86_SRC_DIR}/${infix}.cpp. Adding a level to SVS_ISA_LEVELS "
+            "${SVS_DISPATCH_SRC_DIR}/${infix}.cpp. Adding a level to SVS_ISA_LEVELS "
             "requires creating that file."
         )
     endif()

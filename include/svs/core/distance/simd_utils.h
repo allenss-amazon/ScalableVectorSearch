@@ -16,19 +16,28 @@
 
 #pragma once
 
-#if defined(__i386__) || defined(__x86_64__)
-
 #include <array>
 #include <cstring>
 #include <limits>
 #include <type_traits>
 
-#include "x86intrin.h"
-
 #include "svs/lib/float16.h"
+#include "svs/lib/preprocessor.h"
 #include "svs/lib/static.h"
 
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_X86)
+#if SVS_TARGET_X86
+#include "x86intrin.h"
+#endif
+
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_AARCH64)
+#if SVS_TARGET_AARCH64
+#include <arm_neon.h>
+#endif
+
 namespace svs {
+
+#if SVS_TARGET_X86
 namespace simd {
 
 inline float _mm256_reduce_add_ps(__m256 x) {
@@ -40,6 +49,7 @@ inline float _mm256_reduce_add_ps(__m256 x) {
     return sum;
 }
 } // namespace simd
+#endif
 
 namespace detail {
 template <size_t N> struct MaskRepr {};
@@ -62,7 +72,12 @@ template <> struct MaskRepr<64> {
     using type = uint64_t;
 };
 
+// The type a predicate is carried in. On x86 the Intel(R) AVX-512 mask registers have
+// their own types, and a mask reaches an intrinsic as one of them. Targets whose
+// predication is open-coded -- NEON masks the load instead -- carry the same bits in the
+// plain unsigned integer of that width.
 template <typename T> struct MaskIntrinsic {};
+#if SVS_TARGET_X86
 template <> struct MaskIntrinsic<uint8_t> {
     using mask_type = __mmask8;
 };
@@ -75,6 +90,20 @@ template <> struct MaskIntrinsic<uint32_t> {
 template <> struct MaskIntrinsic<uint64_t> {
     using mask_type = __mmask64;
 };
+#else
+template <> struct MaskIntrinsic<uint8_t> {
+    using mask_type = uint8_t;
+};
+template <> struct MaskIntrinsic<uint16_t> {
+    using mask_type = uint16_t;
+};
+template <> struct MaskIntrinsic<uint32_t> {
+    using mask_type = uint32_t;
+};
+template <> struct MaskIntrinsic<uint64_t> {
+    using mask_type = uint64_t;
+};
+#endif
 } // namespace detail
 
 // Given a length `N`, obtain an appropriate integer type used as a mask for `N` lanes in
@@ -412,6 +441,16 @@ template <> struct ConvertToFloat<8> {
 // The behavior of ``load_a`` and ``load_b`` is identical.
 template <std::integral To, size_t SIMDWidth> struct ConvertForVNNI;
 
+// The Arm counterpart of ``ConvertForVNNI``: a base class for operations that keep their
+// operands as ``SIMDWidth`` lanes of ``To`` and accumulate with the SDOT/UDOT integer dot
+// product rather than converting to floating point. Implements the same interface.
+template <std::integral To, size_t SIMDWidth> struct ConvertForDotProd;
+
+// For operations that keep ``Bits``-wide floating-point operands unconverted and widen them
+// in the multiply-add itself, as Arm's FMLAL does. ``Bits`` is the stored width and
+// ``SIMDWidth`` the lane count. Implements the same interface.
+template <size_t Bits, size_t SIMDWidth> struct ConvertForFhm;
+
 SVS_VALIDATE_BOOL_ENV(SVS_AVX512_VNNI)
 #if SVS_AVX512_VNNI
 
@@ -460,4 +499,9 @@ template <> struct ConvertForVNNI<int16_t, 32> {
 } // namespace simd
 } // namespace svs
 
-#endif // __i386__ || __x86_64__
+// Specializes `ConvertToFloat` and `ConvertForDotProd` for Advanced SIMD. Included last
+// because it fills in templates this header declares.
+SVS_VALIDATE_BOOL_ENV(SVS_TARGET_AARCH64)
+#if SVS_TARGET_AARCH64
+#include "svs/core/distance/simd_utils_neon.h"
+#endif
